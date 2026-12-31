@@ -1,0 +1,76 @@
+name: bridge
+
+on:
+  workflow_dispatch:
+  repository_dispatch:
+    types: [restart]
+
+permissions:
+  contents: write
+
+jobs:
+  bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350   # stay well under the 6h job limit
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
+      - name: Restore state
+        env:
+          DB_ENC_KEY: ${{ secrets.DB_ENC_KEY }}
+        run: |
+          mkdir -p data
+          if [ -f data/bridge.db.enc ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -d -in data/bridge.db.enc -out bridge.db -k "$DB_ENC_KEY"
+            echo "restored bridge.db"
+          else
+            echo "fresh database"
+          fi
+          if [ -f data/state.enc ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -d -in data/state.enc -out bridge.db.state -k "$DB_ENC_KEY"
+            echo "restored token state"
+          fi
+
+      - name: Run bridge (~5h30m)
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TODUS_NUMBER: ${{ secrets.TODUS_NUMBER }}
+          TODUS_PASSWD: ${{ secrets.TODUS_PASSWD }}
+          DB_PATH: ${{ github.workspace }}/bridge.db
+          TODUS_STATE_PATH: ${{ github.workspace }}/bridge.db.state
+          BRIDGE_RUN_SECONDS: '19800'   # 5h30m, then graceful shutdown
+          LOG_LEVEL: INFO
+        run: python bridge.py
+
+      - name: Persist state (encrypted)
+        env:
+          DB_ENC_KEY: ${{ secrets.DB_ENC_KEY }}
+        run: |
+          set -e
+          openssl enc -aes-256-cbc -pbkdf2 -e -in bridge.db -out data/bridge.db.enc -k "$DB_ENC_KEY"
+          openssl enc -aes-256-cbc -pbkdf2 -e -in bridge.db.state -out data/state.enc -k "$DB_ENC_KEY" || true
+          git config user.name "bridge-bot"
+          git config user.email "bridge-bot@users.noreply.github.com"
+          git add data/*.enc
+          git commit -m "db: persist $(date -u +%FT%TZ) [skip ci]" || echo "nothing to commit"
+          git push
+
+      - name: Schedule next run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -sS -X POST \
+            -H "Authorization: token $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/dispatches" \
+            -d '{"event_type":"restart"}' || echo "restart dispatch failed"

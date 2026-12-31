@@ -1,0 +1,157 @@
+"""High-level toDus client: auth + XMPP + media upload/download."""
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import logging
+import mimetypes
+import os
+import time
+
+import aiohttp
+
+from .auth import TodusAuth, AuthError
+from . import xmpp as tx
+from .xmpp import ToDusXMPP, ToDusMessage
+
+log = logging.getLogger('todus.client')
+
+
+class ToDusClient:
+    def __init__(self, number: str, password: str | None = None,
+                 token: str | None = None, state_path: str | None = None):
+        self.number = number
+        self.password = password
+        self.token = token
+        self.token_expire = 0
+        self.state_path = state_path
+        self.xmpp = None
+        self.http = None
+        self.on_message = None
+        if state_path and os.path.exists(state_path):
+            st = json.load(open(state_path))
+            self.password = self.password or st.get('passwd')
+            self.token = self.token or st.get('token')
+            self.token_expire = st.get('token_expire', 0)
+
+    # ---------------- auth ----------------
+
+    async def ensure_token(self) -> str:
+        if self.token and time.time() < self.token_expire - 300:
+            return self.token
+        if not self.password:
+            raise RuntimeError(f'no password for {self.number}; register first')
+        auth = TodusAuth()
+        loop = asyncio.get_event_loop()
+        r = await loop.run_in_executor(None, auth.token, self.number, self.password)
+        self.token = r['token']
+        self.token_expire = r['expire'] if r['expire'] else time.time() + 86400 * 5
+        log.info('token refreshed for %s (expires %s)', self.number,
+                 time.strftime('%Y-%m-%d %H:%M', time.localtime(self.token_expire)))
+        self._save_state()
+        return self.token
+
+    def _save_state(self):
+        if self.state_path:
+            json.dump({
+                'number': self.number, 'passwd': self.password,
+                'token': self.token, 'token_expire': self.token_expire,
+            }, open(self.state_path, 'w'), indent=2)
+            try:
+                os.chmod(self.state_path, 0o600)
+            except OSError:
+                pass
+
+    # ---------------- connection ----------------
+
+    async def connect(self, on_message=None):
+        self.on_message = on_message
+        token = await self.ensure_token()
+        self.http = aiohttp.ClientSession()
+        self.xmpp = ToDusXMPP(self.number, on_message=self._on_msg,
+                              on_event=self._on_event)
+        await self.xmpp.connect(token)
+
+    async def _on_msg(self, msg: ToDusMessage):
+        if self.on_message:
+            await self.on_message(msg)
+
+    async def _on_event(self, event, data):
+        log.info('xmpp event: %s', event)
+
+    async def run_forever(self):
+        """Keep the connection alive, reconnecting on failures."""
+        while True:
+            try:
+                if not self.xmpp or not self.xmpp.connected:
+                    await self.connect(self.on_message)
+                    await self.fetch_offline()
+                await asyncio.sleep(5)
+                if self.xmpp and not self.xmpp.reader.at_eof() is False:
+                    pass
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception('connection error; retrying in 10s')
+                await asyncio.sleep(10)
+
+    # ---------------- messaging ----------------
+
+    async def send_group_text(self, room: str, text: str, reply_xml: str | None = None) -> str:
+        return await self.xmpp.send_message(room, text, msg_type='gc',
+                                            reply_xml=reply_xml)
+
+    async def send_group_media(self, room: str, kind: str, data: bytes,
+                               filename: str, caption: str,
+                               reply_xml: str | None = None,
+                               width=0, height=0, thumb: str | None = None,
+                               hash_hex: str | None = None) -> str:
+        """Upload a file to toDus S3 and send it in a group."""
+        import hashlib
+        if hash_hex is None:
+            hash_hex = hashlib.sha256(data).hexdigest()
+        ftype = {'image': 5, 'gif': 5, 'audio': 6, 'voice': 6,
+                 'video': 7, 'file': 7}.get(kind, 7)
+        put, get = await self.xmpp.get_upload_url(ftype, len(data), room)
+        log.info('uploading %s (%d bytes) -> %s', filename, len(data),
+                 put[:80])
+        async with self.http.put(put, data=data, ssl=False) as r:
+            if r.status not in (200, 201, 204):
+                body = await r.text()
+                raise RuntimeError(f'upload failed {r.status}: {body[:200]}')
+        media = {'kind': kind, 'url': get, 'name': filename,
+                 'size': len(data), 'hash': hash_hex,
+                 'width': width, 'height': height, 'thumb': thumb}
+        return await self.xmpp.send_message(
+            room, caption if caption else None, msg_type='gc',
+            media=media, reply_xml=reply_xml)
+
+    async def download_media(self, msg: ToDusMessage) -> bytes:
+        url = msg.media['url']
+        # try fresh signed URL via gurl IQ
+        try:
+            fresh = await self.xmpp.get_download_url(url)
+            if fresh:
+                url = fresh
+        except Exception as e:
+            log.debug('gurl exchange failed (%s); using original url', e)
+        async with self.http.get(url, ssl=False) as r:
+            if r.status != 200:
+                raise RuntimeError(f'download failed {r.status}')
+            return await r.read()
+
+    # ---------------- groups ----------------
+
+    async def create_group(self, name: str, members: list[str]) -> str:
+        jids = [f'{m}@{tx.DOMAIN}' for m in members]
+        return await self.xmpp.create_group(name, jids)
+
+    async def fetch_offline(self):
+        await self.xmpp.fetch_offline()
+
+    async def disconnect(self):
+        if self.xmpp:
+            await self.xmpp.disconnect()
+        if self.http:
+            await self.http.close()
