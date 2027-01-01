@@ -18,6 +18,18 @@ from .xmpp import ToDusXMPP, ToDusMessage
 log = logging.getLogger('todus.client')
 
 
+def _jwt_exp(token: str) -> int:
+    """Real expiry parsed from the JWT payload (unix seconds); 0 if unknown."""
+    import base64
+    import json as _json
+    try:
+        p = token.split('.')[1]
+        p += '=' * (-len(p) % 4)
+        return int(_json.loads(base64.urlsafe_b64decode(p)).get('exp', 0))
+    except Exception:
+        return 0
+
+
 class ToDusClient:
     def __init__(self, number: str, password: str | None = None,
                  token: str | None = None, state_path: str | None = None,
@@ -43,26 +55,53 @@ class ToDusClient:
     # ---------------- auth ----------------
 
     async def ensure_token(self, force: bool = False) -> str:
-        # externally issued JWT (e.g. from a host whose IP is allowed by the
-        # toDus auth server; Azure/GH-runner ranges are blocked)
+        """Token chain: valid cache → direct refresh → external TODUS_JWT.
+
+        auth.todus.cu refuses token issuance from some datacenter ranges
+        (GitHub Actions runners), so an externally-issued JWT (repo secret
+        TODUS_JWT) is the fallback; XMPP itself is reachable from anywhere.
+        """
+        now = time.time()
+        # 1) cached token with real remaining validity
+        if not force and self.token:
+            exp = _jwt_exp(self.token) or self.token_expire
+            if exp - now > 600:
+                if exp != self.token_expire:
+                    self.token_expire = exp
+                    self._save_state()
+                return self.token
+        # 2) direct refresh (works from IPs the auth server allows)
+        try:
+            return await self._refresh_token()
+        except Exception as e:
+            log.warning('direct token refresh failed: %s', e)
+        # 3) externally-issued JWT (secret TODUS_JWT) if still valid
         env_jwt = os.environ.get('TODUS_JWT', '').strip()
-        if env_jwt and env_jwt != self.token:
-            self.token = env_jwt
-            self.token_expire = time.time() + 20 * 3600   # assume ~23h validity
-            log.info('using externally provided TODUS_JWT')
-            self._save_state()
-            return self.token
-        if not force and self.token and time.time() < self.token_expire - 300:
-            return self.token
+        if env_jwt:
+            exp = _jwt_exp(env_jwt)
+            if exp - now > 600:
+                self.token, self.token_expire = env_jwt, exp
+                log.info('using externally provided TODUS_JWT '
+                         '(valid for %.1fh)', (exp - now) / 3600)
+                self._save_state()
+                return env_jwt
+            log.error('TODUS_JWT present but expired (exp=%s)', exp)
+        raise RuntimeError(
+            'no valid JWT: direct refresh failed (auth.todus.cu blocks this '
+            'IP range?) and TODUS_JWT is missing/expired. Re-issue the JWT '
+            'from an allowed host and update the repo secret.')
+
+    async def _refresh_token(self) -> str:
         if not self.password:
             raise RuntimeError(f'no password for {self.number}; register first')
         auth = TodusAuth()
         loop = asyncio.get_event_loop()
         r = await loop.run_in_executor(None, auth.token, self.number, self.password)
         self.token = r['token']
-        self.token_expire = r['expire'] if r['expire'] else time.time() + 86400 * 5
-        log.info('token refreshed for %s (expires %s)', self.number,
-                 time.strftime('%Y-%m-%d %H:%M', time.localtime(self.token_expire)))
+        self.token_expire = _jwt_exp(self.token) or (
+            r['expire'] or int(time.time() + 23 * 3600))
+        log.info('token refreshed for %s (valid for %.1fh)', self.number,
+                 (self.token_expire - time.time()) / 3600)
         self._save_state()
         return self.token
 

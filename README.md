@@ -4,7 +4,7 @@ Puente bidireccional de mensajes entre un grupo de **Telegram** y un grupo de
 **toDus** (la mensajería cubana). Corre en **GitHub Actions** con reinicio
 automático y base de datos SQLite persistente (cifrada en el repo).
 
-- Bot de Telegram: **@todus_puente_bot** («Telegram Bridge»)
+- Bot de Telegram: **@todusbridgetg_bot** («Telegram Bridge»)
 - Cuenta toDus del puente: **5363285436** («Telegram Bridge», toDus ID `telegrambridge`)
 
 ---
@@ -13,7 +13,7 @@ automático y base de datos SQLite persistente (cifrada en el repo).
 
 ### 1. Vincular los grupos (una sola vez)
 
-1. **Agrega el bot [@todus_puente_bot](https://t.me/todus_puente_bot) a tu
+1. **Agrega el bot [@todusbridgetg_bot](https://t.me/todus_puente_bot) a tu
    grupo de Telegram** (mejor como administrador; el modo privacidad del bot
    debe estar desactivado, ya lo está).
 2. En el grupo de **Telegram** envía:
@@ -99,6 +99,7 @@ Telegram group ⇄ Telethon (bot, long polling)
 | `TODUS_NUMBER` | Número toDus del puente (`5363285436`) |
 | `TODUS_PASSWD` | Contraseña de la cuenta (la devuelve `users.register`) |
 | `DB_ENC_KEY` | Clave para cifrar la BD antes de subirla al repo |
+| `TODUS_JWT` | JWT emitido externamente (respaldo si la IP del runner está bloqueada) |
 | `TODUS_NAMES` | Nombres sembrados `numero:Nombre,numero:Nombre` |
 
 ## 🚀 Despliegue
@@ -120,6 +121,35 @@ reenvían (protección de bucle). No uses esa cuenta para chatear.
 - Respuestas hiladas en ambas direcciones ✅
 - `/id` + `/bridge` + confirmación en ambos grupos ✅
 - Reconexión con cola offline de toDus ✅
+
+## 🔑 Mantenimiento del JWT (~24 h)
+
+El servidor `auth.todus.cu` **rechaza la emisión de JWT desde los rangos IP de
+GitHub Actions** (403 `unauthorized` aunque la contraseña sea correcta); el
+XMPP (`im.todus.cu:1756`) sí es accesible desde cualquier IP. Los JWT duran
+~23 h y coexisten entre sí (emitir uno no invalida el anterior).
+
+El puente resuelve el token en cadena, en este orden:
+
+1. **JWT en caché** (estado persistido cifrado en `data/state.enc`)
+2. **Emisión directa** contra `auth.todus.cu` (funciona desde IPs permitidas)
+3. **Secret `TODUS_JWT`**: un JWT emitido desde un host permitido
+   (p. ej. con `python -c "from todus.auth import TodusAuth; ..."`)
+
+Si el JWT vence y ninguna vía funciona, el run termina ordenadamente,
+persiste el estado y el **cron cada 6 h** reintenta; en cuanto el secret
+`TODUS_JWT` se actualice con un JWT fresco, el puente se recupera solo.
+Para emitirlo desde una IP permitida:
+
+```python
+import json, sys
+sys.path.insert(0, '.')
+from todus.auth import TodusAuth
+pw = json.load(open('passwd.json'))['passwd']   # contraseña de la cuenta puente
+print(TodusAuth().token('5363285436', pw)['token'])
+```
+
+y actualizar el secret: `gh secret set TODUS_JWT -b "<jwt>"`.
 
 ## ⚠️ Aviso
 

@@ -64,6 +64,7 @@ class Bridge:
                                  state_path=STATE_PATH)
         self.tg_media_dir = tempfile.mkdtemp(prefix='tg_media_')
         self._stopping = False
+        self._started_at = 0
 
     # ------------------------------------------------------------------ util
 
@@ -95,6 +96,7 @@ class Bridge:
     # ---------------------------------------------------------------- setup
 
     async def start(self):
+        self._started_at = time.time()
         # -- telegram bot
         self.tg = TelegramClient(StringSession(''), API_ID, API_HASH)
         self.tg.parse_mode = 'md'   # render **Nombre:** as bold
@@ -136,13 +138,33 @@ class Bridge:
 
     async def run(self):
         await self.start()
+        auth_failures = 0
         try:
             if RUN_SECONDS > 0:
-                await asyncio.sleep(RUN_SECONDS)
+                while not self._stopping:
+                    await asyncio.sleep(10)
+                    if RUN_SECONDS and self._started_at + RUN_SECONDS < time.time():
+                        log.info('run window finished; shutting down gracefully')
+                        break
+                    # health check / reconnect
+                    if not self.todus.xmpp or not self.todus.xmpp.connected:
+                        log.warning('todus disconnected; reconnecting')
+                        try:
+                            await self.todus.connect(on_message=self._on_todus_message)
+                            await self.todus.fetch_offline()
+                            auth_failures = 0
+                        except Exception as e:
+                            log.exception('todus reconnect failed')
+                            if 'no valid JWT' in str(e):
+                                auth_failures += 1
+                                if auth_failures >= 3:
+                                    log.error('JWT expired and not refreshable '
+                                              'from here; exiting (cron/self-'
+                                              'dispatch will retry)')
+                                    break
             else:
                 while not self._stopping:
                     await asyncio.sleep(10)
-                    # health check / reconnect
                     if not self.todus.xmpp or not self.todus.xmpp.connected:
                         log.warning('todus disconnected; reconnecting')
                         try:
