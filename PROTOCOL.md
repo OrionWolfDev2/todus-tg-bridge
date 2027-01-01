@@ -118,3 +118,29 @@ Tras conectar: `<p xmlns='jc' type='xa'><status>offline</status></p>` e
 `<iq t='get'><query xmlns='t:offline'/></iq>`. El servidor reenvía los mensajes
 retenidos con la extensión `todus_offline` y termina con un mensaje con
 `todus_end_offline`. Borrado de la cola: `<query xmlns='t:offline:del'/>` (set).
+
+## Quirks del servidor (verificados empíricamente)
+
+1. **El IQ `t:offline` no recibe respuesta IQ.** El servidor envía los
+   mensajes retenidos y termina con un mensaje `<m><todus_end_offline/></m>`.
+   No esperar el result del IQ.
+2. **El servidor cierra conexiones inactivas en ~5-10 s.** La app hace ping
+   cada 30 s (PingManager) pero con tráfico constante; el puente hace ping
+   cada 10 s (`<ping xmlns='urn:xmpp:ping'/>` sí responde result).
+3. **Presencia MUC obligatoria por sala y por recurso**: sin
+   `<p o='room@muclight…/usuario'/>` los mensajes del grupo solo llegan por
+   la cola offline. Al reconectar (socket nuevo) hay que re-enviar presencia
+   a todas las salas.
+4. **`<forwarded>` (citas) solo sobrevive si va ANTES del `<body>`** dentro
+   del `<m>`. Si va después del body, el servidor lo elimina antes de
+   despachar el mensaje al resto (verificado con 4 variaciones A/B/C/D).
+   El inner debe llevar `o=sala@muclight…`, `f=autor` (JID del miembro),
+   `t='gc'`, body no vacío y `<k xmlns='x8'/>`, más un `<delay>` con stamp.
+5. **El roster clásico no existe** (`jabber:iq:roster` → service-unavailable).
+   Los nombres hay que cachearlos aparte.
+6. **`users.register` rota la contraseña de la cuenta** en cada llamada: el
+   servidor devuelve una nueva y la anterior queda invalidada.
+7. **JWT con validez ~24 h**; refrescar con `v2/auth/token` (sin SMS).
+8. **Recursos múltiples por usuario coexisten** (`_Android` de la app y
+   `_bridge` del puente), pero la presencia de sala parece registarse por
+   recurso: cada recurso debe enviar su propia presencia a la sala.

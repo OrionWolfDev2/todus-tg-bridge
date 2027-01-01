@@ -20,12 +20,14 @@ log = logging.getLogger('todus.client')
 
 class ToDusClient:
     def __init__(self, number: str, password: str | None = None,
-                 token: str | None = None, state_path: str | None = None):
+                 token: str | None = None, state_path: str | None = None,
+                 resource_suffix: str = '_bridge'):
         self.number = number
         self.password = password
         self.token = token
         self.token_expire = 0
         self.state_path = state_path
+        self.resource_suffix = resource_suffix
         self.xmpp = None
         self.http = None
         self.on_message = None
@@ -67,29 +69,50 @@ class ToDusClient:
 
     async def connect(self, on_message=None):
         self.on_message = on_message
+        # clean up any previous connection
+        if self.xmpp is not None:
+            try:
+                await self.xmpp.disconnect()
+            except Exception:
+                pass
         token = await self.ensure_token()
-        self.http = aiohttp.ClientSession()
+        if self.http is None:
+            self.http = aiohttp.ClientSession()
         self.xmpp = ToDusXMPP(self.number, on_message=self._on_msg,
-                              on_event=self._on_event)
+                              on_event=self._on_event,
+                              resource_suffix=self.resource_suffix)
         await self.xmpp.connect(token)
+
+    async def _on_event(self, event, data):
+        log.info('xmpp event: %s', event)
+        if event == 'connected':
+            # (re)join all my groups so live messages flow
+            try:
+                await self.join_all_groups()
+            except Exception:
+                log.exception('auto-join failed')
+
+    async def join_all_groups(self):
+        groups = await self.xmpp.my_groups()
+        rooms = list(groups.keys())
+        for room in rooms:
+            if room not in self.xmpp.joined_rooms:
+                await self.xmpp.join_room(room)
+        log.info('presence in %d groups', len(rooms))
+        return rooms
 
     async def _on_msg(self, msg: ToDusMessage):
         if self.on_message:
             await self.on_message(msg)
 
-    async def _on_event(self, event, data):
-        log.info('xmpp event: %s', event)
-
-    async def run_forever(self):
+    async def run_forever(self, poll_interval=5):
         """Keep the connection alive, reconnecting on failures."""
         while True:
             try:
                 if not self.xmpp or not self.xmpp.connected:
                     await self.connect(self.on_message)
                     await self.fetch_offline()
-                await asyncio.sleep(5)
-                if self.xmpp and not self.xmpp.reader.at_eof() is False:
-                    pass
+                await asyncio.sleep(poll_interval)
             except asyncio.CancelledError:
                 raise
             except Exception:

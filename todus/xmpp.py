@@ -173,10 +173,12 @@ class ToDusMessage:
 
 
 class ToDusXMPP:
-    def __init__(self, number: str, on_message=None, on_event=None):
+    def __init__(self, number: str, on_message=None, on_event=None,
+                 resource_suffix: str = '_bridge'):
         self.number = number
         self.token = None
-        self.resource = hashlib.md5(number.encode()).hexdigest() + '_Android'
+        self.resource_suffix = resource_suffix
+        self.resource = hashlib.md5(number.encode()).hexdigest() + resource_suffix
         self.on_message = on_message    # async callback(ToDusMessage)
         self.on_event = on_event        # async callback(str event, data)
         self.reader = None
@@ -185,6 +187,9 @@ class ToDusXMPP:
         self.iq_waiters = {}
         self.connected = False
         self._tasks = []
+        self._offline_ids = []
+        self.rooms_to_join = set()      # room JIDs to keep presence in
+        self.joined_rooms = set()
 
     # ---------------- low level ----------------
 
@@ -245,7 +250,7 @@ class ToDusXMPP:
             raise RuntimeError('SASL failed: ' + el_to_xml(parsed['sasl']))
         log.info('SASL PLAIN OK')
 
-        # stream restart
+        # stream restart (server sends a brand new XML document -> fresh parser)
         ready.clear()
         parsed['features2'] = None
 
@@ -256,22 +261,29 @@ class ToDusXMPP:
                 parsed['features2'] = el
                 ready.set()
 
-        self.parser.on_element = on_el3
+        self.parser = StreamParser(on_el3)
         await self._send(
-            "<?xml version='1.0'?><stream:stream to='im.todus.cu' "
-            "xmlns='jc' xmlns:stream='x1' version='1.0'>")
+            "<stream:stream to='im.todus.cu' xmlns='jc' "
+            "xmlns:stream='x1' version='1.0'>")
         await asyncio.wait_for(ready.wait(), 20)
         feats2 = parsed['features2']
         log.debug('features2: %s', el_to_xml(feats2)[:300])
 
+        # from now on, route everything through the main dispatcher
+        self.parser.on_element = self._on_stream_element
+
         # bind if offered
         if child(feats2, 'b1', 'x4'):
             res = await self._iq(
-                f"<b1 xmlns='x4'><resource>{self.resource}</resource></b1>",
+                f"<b1 xmlns='x4'><re>{self.resource}</re></b1>",
                 t='set')
             jid_el = child(res, 'b1', 'x4')
-            if jid_el is not None and 'o' in jid_el['attrs']:
-                self.jid = jid_el['attrs']['o']
+            if jid_el is not None:
+                jid_c = child(jid_el, 'jid')
+                if jid_c is not None and jid_c['text']:
+                    self.jid = jid_c['text']
+                elif 'o' in jid_el['attrs']:
+                    self.jid = jid_el['attrs']['o']
             log.info('bound: %s', self.jid)
         if child(feats2, 's1', 'x5'):
             await self._iq("<s1 xmlns='x5'/>", t='set')
@@ -281,8 +293,18 @@ class ToDusXMPP:
         await self._send("<p xmlns='jc'/>")
         self.connected = True
 
-        # main handler mode
-        self.parser.on_element = self._on_stream_element
+        # keepalive: app pings every 30s (PingManager.setPingInterval(30))
+        self._tasks.append(asyncio.ensure_future(self._ping_loop()))
+
+        # MUC Light: re-join rooms after (re)connect — the server forgets
+        # room presences on new sockets (per bridge-todus reference impl).
+        self.joined_rooms = set()
+        for room in list(self.rooms_to_join):
+            try:
+                await self.join_room(room)
+            except Exception:
+                log.warning('rejoin failed for %s', room)
+
         log.info('✅ connected as %s', self.jid)
         if self.on_event:
             asyncio.ensure_future(self.on_event('connected', None))
@@ -295,7 +317,10 @@ class ToDusXMPP:
                     log.warning('stream closed by server')
                     break
                 log.debug('<< %s', data[:250])
-                self.parser.feed(data)
+                try:
+                    self.parser.feed(data)
+                except Exception:
+                    log.exception('xml parse error (data=%r)', data[:120])
         except (ConnectionError, ssl.SSLError, asyncio.IncompleteReadError) as e:
             log.warning('recv loop ended: %r', e)
         except Exception:
@@ -326,15 +351,30 @@ class ToDusXMPP:
         msg = self._parse_message(el)
         if msg is None:
             return
-        if msg.end_offline and self.on_event:
-            await self.on_event('offline_end', None)
+        if msg.end_offline:
+            # acknowledge the offline batch so the server clears its queue
+            ids, self._offline_ids = self._offline_ids, []
+            if ids:
+                try:
+                    id_xml = ''.join(f'<id>{xml_escape(i)}</id>' for i in ids)
+                    await self._iq(
+                        f"<query xmlns='t:offline:del'>{id_xml}</query>",
+                        t='set')
+                    log.info('acked %d offline messages', len(ids))
+                except Exception:
+                    log.exception('offline ack failed')
+            ev = getattr(self, '_offline_done', None)
+            if ev is not None and not ev.is_set():
+                ev.set()
+            if self.on_event:
+                await self.on_event('offline_end', None)
             return
         # send received marker
         if msg.id and not msg.offline:
             try:
                 await self._send(
                     f"<m xmlns='jc' t='c' o='{xml_escape(msg.from_)}' "
-                    f"i='{uuid.uuid4()}'><rd xmlns='x8' o='{xml_escape(msg.id)}'/></m>")
+                    f"i='{uuid.uuid4().hex}'><rd xmlns='x8' i='{xml_escape(msg.id)}'/></m>")
             except Exception:
                 pass
         if self.on_message:
@@ -354,7 +394,7 @@ class ToDusXMPP:
         if b is not None:
             msg.body = b['text']
         # offline wrapper
-        off = child(el, 'todus_offline', 'jc')
+        off = child(el, 'todus_offline', 'jc') or child(el, 'todus_offline')
         if off is not None:
             msg.offline = True
             ts = off['attrs'].get('ts')
@@ -363,7 +403,11 @@ class ToDusXMPP:
                     msg.timestamp = int(ts)
                 except ValueError:
                     pass
-        if child(el, 'todus_end_offline', 'jc') is not None or el['attrs'].get('i', '') == 'todus_end_offline':
+            if msg.id:
+                self._offline_ids.append(msg.id)
+        if (child(el, 'todus_end_offline', 'jc') is not None
+                or child(el, 'todus_end_offline', '') is not None
+                or child(el, 'todus_end_offline') is not None):
             msg.end_offline = True
             return msg
         # media extensions (attribute style)
@@ -405,7 +449,7 @@ class ToDusXMPP:
         finally:
             self.iq_waiters.pop(iid, None)
         if res['attrs'].get('t') == 'error':
-            err = child(res, 'er') or child(res, 'error')
+            err = child(res, 'error') or child(res, 'er')
             raise RuntimeError(f'IQ error: {el_to_xml(err)[:200] if err is not None else el_to_xml(res)[:300]}')
         return res
 
@@ -416,6 +460,11 @@ class ToDusXMPP:
                            mid: str | None = None) -> str:
         mid = mid or uuid.uuid4().hex
         parts = [f"<m xmlns='jc' t='{msg_type}' o='{xml_escape(to_jid)}' i='{mid}'>"]
+        # IMPORTANT: the server strips <forwarded> when it appears AFTER the
+        # body — quotes only survive when forwarded comes FIRST (empirically
+        # verified, matches the APK's stanza order).
+        if reply_xml:
+            parts.append(reply_xml)
         if body is not None:
             parts.append(f'<b>{xml_escape(body)}</b>')
         if media:
@@ -435,9 +484,6 @@ class ToDusXMPP:
             if media.get('thumb'):
                 a['tnail'] = media['thumb']
             parts.append(f'<{kind} xmlns="{ns}"{attrs_str(a)}/>')
-        if reply_xml:
-            parts.append(
-                f"<forwarded xmlns='urn:xmpp:forward:0'>{reply_xml}</forwarded>")
         parts.append("<k xmlns='x8'/>")   # markable
         parts.append('</m>')
         await self._send(''.join(parts))
@@ -469,6 +515,26 @@ class ToDusXMPP:
 
     # ---- groups (MUC Light) ----
 
+    async def join_room(self, room: str):
+        """Send MUC presence to a room so live group messages are delivered.
+
+        Without this, group messages only arrive via the offline queue."""
+        await self._send(
+            f"<p xmlns='jc' o='{xml_escape(room)}/{self.number}'/>")
+        self.joined_rooms.add(room)
+        self.rooms_to_join.add(room)
+        log.info('joined room %s', room)
+
+    async def leave_room(self, room: str):
+        try:
+            await self._send(
+                f"<p xmlns='jc' type='unavailable' "
+                f"o='{xml_escape(room)}/{self.number}'/>")
+        except Exception:
+            pass
+        self.joined_rooms.discard(room)
+        self.rooms_to_join.discard(room)
+
     async def create_group(self, name: str, occupants: list[str],
                            subject: str = '') -> str:
         group_id = uuid.uuid4().hex
@@ -497,14 +563,32 @@ class ToDusXMPP:
         return members
 
     async def my_groups(self, limit=50, offset=0) -> dict:
+        """My groups. Response items: <muc v='affiliation'>room@service</muc>."""
         res = await self._iq(
             f"<query xmlns='todus:muclight:my_mucs:2' limit='{limit}' offset='{offset}'/>",
             t='get', to=MUC_SERVICE)
         q = child(res, 'query', 'todus:muclight:my_mucs:2')
         groups = {}
-        for u in children(q, 'user'):
-            groups[u['text']] = u['attrs'].get('affiliation', 'member')
+        for u in children(q, 'muc'):
+            groups[u['text']] = u['attrs'].get('v', 'member')
+        # fallback: some responses use <user> items
+        if not groups:
+            for u in children(q, 'user'):
+                groups[u['text']] = u['attrs'].get('affiliation',
+                                                   u['attrs'].get('v', 'member'))
         return groups
+
+    async def get_roster(self) -> dict:
+        """Fetch roster (contact list with display names)."""
+        res = await self._iq("<query xmlns='jabber:iq:roster'/>", t='get')
+        q = child(res, 'query', 'jabber:iq:roster')
+        out = {}
+        for it in children(q, 'item'):
+            jid = it['attrs'].get('jid', '')
+            name = it['attrs'].get('name', '')
+            if jid:
+                out[jid] = name
+        return out
 
     async def change_group_config(self, room: str, name=None, subject=None):
         inner = ''
@@ -516,15 +600,62 @@ class ToDusXMPP:
 
     # ---- offline ----
 
-    async def fetch_offline(self):
-        await self._send("<p xmlns='jc' type='xa'><status>offline</status></p>")
-        await self._send("<iq xmlns='jc' t='get' i='offline-1'>"
-                         "<query xmlns='t:offline'/></iq>")
+    async def fetch_offline(self, timeout=20):
+        """Trigger offline delivery. The server does NOT answer this IQ;
+        it streams retained messages and ends with a <todus_end_offline/>
+        message. We wait for that terminator."""
+        self._offline_done = asyncio.Event()
+        await self._send("<p xmlns='jc'><priority>1</priority><show>xa</show></p>")
+        await self._send(
+            f"<iq xmlns='jc' t='get' i='off-{uuid.uuid4().hex[:8]}'>"
+            f"<query xmlns='t:offline'/></iq>")
+        try:
+            await asyncio.wait_for(self._offline_done.wait(), timeout)
+            log.info('offline batch complete')
+        except asyncio.TimeoutError:
+            log.warning('offline terminator not received (timeout)')
+        # back to normal presence
+        await self._send("<p xmlns='jc'/>")
 
-    async def ack_offline(self):
-        await self._iq("<query xmlns='t:offline:del'/>", t='set')
+    async def ack_offline(self, ids: list[str] | None = None):
+        ids = ids or self._offline_ids
+        if ids:
+            id_xml = ''.join(f'<id>{xml_escape(i)}</id>' for i in ids)
+            await self._iq(
+                f"<query xmlns='t:offline:del'>{id_xml}</query>", t='set')
+            self._offline_ids = []
+
+    async def _ping_loop(self):
+        """Server closes idle streams after just a few seconds; ping often."""
+        first = True
+        misses = 0
+        while self.connected:
+            await asyncio.sleep(5 if first else 10)
+            first = False
+            if not self.connected:
+                break
+            try:
+                await self._iq("<ping xmlns='urn:xmpp:ping'/>", t='get',
+                               timeout=8)
+                misses = 0
+            except asyncio.TimeoutError:
+                misses += 1
+                log.warning('ping timeout (%d)', misses)
+                if misses >= 3:
+                    log.error('too many ping misses; dropping connection')
+                    try:
+                        self.writer.close()
+                    except Exception:
+                        pass
+                    return
+            except Exception:
+                return
 
     async def disconnect(self):
+        self.connected = False
+        for t in self._tasks:
+            t.cancel()
+        self._tasks = []
         try:
             await self._send('</stream:stream>')
         except Exception:

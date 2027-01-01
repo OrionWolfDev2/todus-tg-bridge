@@ -21,6 +21,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
@@ -78,10 +79,13 @@ class Bridge:
         return name
 
     def todus_display_name(self, msg) -> str:
-        jid = msg.sender_bare if msg.type == 'c' else msg.muc_nick
-        bare = (jid or '').split('@')[0]
-        cached = self.db.get_name(jid or bare)
-        return cached or bare or 'toDus'
+        nick = msg.muc_nick
+        if not nick:
+            return 'toDus'
+        cached = self.db.get_name(nick) or self.db.get_name(f'{nick}@{DOMAIN}')
+        if cached:
+            return cached
+        return nick
 
     def fmt(self, name: str, text: str | None) -> str:
         return f'{name}: {text}' if text else f'{name}:'
@@ -104,6 +108,28 @@ class Bridge:
         await self.todus.connect(on_message=self._on_todus_message)
         await self.todus.fetch_offline()
         log.info('todus connected as %s', TODUS_NUMBER)
+
+        # cache roster names for pretty display (server may not support roster)
+        try:
+            roster = await self.todus.xmpp.get_roster()
+            for jid, name in roster.items():
+                if name:
+                    self.db.set_name(jid, name)
+                    self.db.set_name(jid.split('@')[0], name)
+            log.info('roster: %d contacts', len(roster))
+        except Exception:
+            log.info('roster not available; using seeded names')
+
+        # seeded names: TODUS_NAMES="5350321300:Miguel,5363285436:Juan Miguel"
+        names_env = os.environ.get('TODUS_NAMES', '')
+        for pair in names_env.split(','):
+            if ':' in pair:
+                num, name = pair.split(':', 1)
+                num, name = num.strip(), name.strip()
+                if num and name:
+                    self.db.set_name(num, name)
+                    self.db.set_name(f'{num}@{DOMAIN}', name)
+                    log.info('seeded name %s -> %s', num, name)
 
     async def run(self):
         await self.start()
@@ -169,7 +195,12 @@ class Bridge:
 
         # ---- media?
         media = msg.media
-        kind, data, fname, extra = await self._tg_extract_media(event, media)
+        try:
+            kind, data, fname, extra = await self._tg_extract_media(event, media)
+        except Exception:
+            log.exception('TG media extraction failed')
+            await event.reply('❌ La multimedia no pudo reenviarse a toDus.')
+            return
         if kind and data is not None:
             if len(data) > TODUS_MAX_UL:
                 await event.reply(
@@ -208,7 +239,10 @@ class Bridge:
                 with open(data, 'rb') as f:
                     blob = f.read()
                 os.unlink(data)
-                w, h = media.photo.w or 0, media.photo.h or 0
+                w = h = 0
+                for s in (media.photo.sizes or []):
+                    if getattr(s, 'w', 0):
+                        w, h = s.w, getattr(s, 'h', 0) or 0
                 return 'image', blob, 'foto.jpg', {'width': w, 'height': h}
 
         if isinstance(media, MessageMediaDocument) and media.document:
@@ -307,23 +341,27 @@ class Bridge:
         # ignore private messages
         if msg.type != 'gc':
             return
-        room = msg.to.split('/')[0] if msg.type == 'gc' else None
-        # for groupchat, the 'to' is the room jid
-        room = (msg.to or '').split('/')[0]
-        if not room:
-            return
-        bridge = self.db.get_bridge(todus_room=room)
-        if not bridge:
+        # groupchat: 'from' = room@muclight.im.todus.cu/nick (per APK MessageManager)
+        room = msg.sender_bare
+        if not room or '@' not in room:
             return
         # loop guard: own messages
         sender_nick = msg.muc_nick
         if sender_nick == TODUS_NUMBER:
             return
         text = (msg.body or '').strip()
+        log.info('todus msg from %s in %s: %r%s%s',
+                 sender_nick, room, text[:60],
+                 f' media={msg.media["kind"]}' if msg.media else '',
+                 f' reply_to={msg.reply_to_id[:12]}…' if msg.reply_to_id else '')
 
-        # ---- commands in toDus group
+        # ---- commands in toDus group (handled even if not linked yet)
         if text.startswith('/'):
-            await self._todus_command(msg, bridge, text)
+            await self._todus_command(msg, text)
+            return
+
+        bridge = self.db.get_bridge(todus_room=room)
+        if not bridge:
             return
 
         name = self.todus_display_name(msg)
@@ -373,20 +411,35 @@ class Bridge:
                 log.exception('send text to telegram failed')
 
     def _build_reply_xml(self, msg):
-        """Serialize enough of a toDus message to embed in <forwarded>."""
-        f = xml_escape(msg.from_)
+        """Build the <forwarded> quote exactly like the APK / bridge-todus:
+        inner <m> has o=room, f=member-author, t='gc', plus <delay> stamp."""
+        from datetime import datetime, timezone
+        room = msg.sender_bare
+        author = msg.muc_nick or msg.from_
         i = xml_escape(msg.id)
         b = xml_escape(msg.body or '')
         media_attr = ''
         if msg.media:
             m = msg.media
-            media_attr = (f"<{m['kind']} xmlns=\"{ {'image':'image:n','audio':'audio:n','video':'video:n','voice':'voice:n','file':'file:n','gif':'gif:n'}.get(m['kind'],'file:n') }\""
-                          f" i=\"{xml_escape(m.get('url',''))}\" mi=\"{i}\""
-                          f" url=\"{xml_escape(m.get('url',''))}\""
-                          f" n=\"{xml_escape(m.get('name',''))}\""
-                          f" s=\"{m.get('size',0)}\"/>")
-        return (f"<m xmlns='jc' t='gc' o='{xml_escape(msg.to)}' f='{f}' i='{i}'>"
-                f'<b>{b}</b>{media_attr}</m>')
+            ns = {'image': 'image:n', 'audio': 'audio:n', 'video': 'video:n',
+                  'voice': 'voice:n', 'file': 'file:n', 'gif': 'gif:n'}.get(m['kind'], 'file:n')
+            media_attr = (f"<{m['kind']} xmlns='{ns}'"
+                          f" i='{xml_escape(m.get('url', ''))}' mi='{i}'"
+                          f" url='{xml_escape(m.get('url', ''))}'"
+                          f" n='{xml_escape(m.get('name', ''))}'"
+                          f" s='{m.get('size', 0)}'/>")
+        ts_ms = msg.timestamp or int(time.time() * 1000)
+        try:
+            stamp = datetime.fromtimestamp(ts_ms / 1000, timezone.utc).isoformat(
+                timespec='milliseconds')
+        except Exception:
+            stamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
+        inner = (f"<m xmlns='jc' o='{xml_escape(room)}' "
+                 f"f='{xml_escape(author)}' i='{i}' t='gc'>"
+                 f"<b>{b}</b>{media_attr}<k xmlns='x8'/></m>")
+        return ("<forwarded xmlns='urn:xmpp:forward:0'>"
+                f"<delay xmlns='urn:xmpp:delay' stamp='{stamp}'/>"
+                f'{inner}</forwarded>')
 
     async def _send_tg_media(self, chat_id, kind, data, fname, caption,
                              reply_to=None):
@@ -419,8 +472,8 @@ class Bridge:
             except OSError:
                 pass
 
-    async def _todus_command(self, msg, bridge, text):
-        room = (msg.to or '').split('/')[0]
+    async def _todus_command(self, msg, text):
+        room = msg.sender_bare
         parts = text.split()
         cmd = parts[0].lower()
         arg = parts[1] if len(parts) > 1 else ''
@@ -440,11 +493,15 @@ class Bridge:
                     room, f'Puente: ❌ no puedo acceder al grupo de Telegram {tg_id}. '
                           f'Agrega el bot al grupo primero.')
                 return
-            if bridge and bridge['todus_room'] != room:
-                # this toDus room already bridged to another tg group
-                pass
+            # one link per toDus room: replace previous if any
+            self.db.unlink(todus_room=room)
             ok = self.db.link(tg_id, room)
             if ok:
+                # make sure we keep presence in this room
+                try:
+                    await self.todus.xmpp.join_room(room)
+                except Exception:
+                    log.exception('join room failed')
                 await self.todus.send_group_text(
                     room, 'Puente: ✅ Ambos grupos fueron vinculados. '
                           'Los mensajes fluirán entre Telegram y toDus.')
