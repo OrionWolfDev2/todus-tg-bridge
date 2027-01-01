@@ -124,9 +124,12 @@ reenvían (protección de bucle). No uses esa cuenta para chatear.
 
 ## 🔑 Mantenimiento del JWT (~24 h)
 
-El servidor `auth.todus.cu` **rechaza la emisión de JWT desde los rangos IP de
-GitHub Actions** (403 `unauthorized` aunque la contraseña sea correcta); el
-XMPP (`im.todus.cu:1756`) sí es accesible desde cualquier IP. Los JWT duran
+El servidor de toDus **bloquea los rangos IP de los runners alojados de
+GitHub** en ambas capas: la emisión de JWT en `auth.todus.cu` (403 aunque la
+contraseña sea correcta) **y también el SASL del XMPP** (un JWT fresco y
+válido es rechazado con `not-authorized` desde esas IPs). El puente por
+tanto necesita un ejecutor con IP no bloqueada: variable de repo
+`RUNNER_LABEL` para apuntar a un runner *self-hosted* (p. ej. una MV). Los JWT duran
 ~23 h y coexisten entre sí (emitir uno no invalida el anterior).
 
 El puente resuelve el token en cadena, en este orden:

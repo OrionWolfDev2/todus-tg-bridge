@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   bridge:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 350   # stay well under the 6h job limit
     steps:
       - uses: actions/checkout@v4
