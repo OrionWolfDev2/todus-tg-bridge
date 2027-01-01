@@ -122,24 +122,28 @@ reenvían (protección de bucle). No uses esa cuenta para chatear.
 - `/id` + `/bridge` + confirmación en ambos grupos ✅
 - Reconexión con cola offline de toDus ✅
 
-## 🌐 WARP: cómo el puente elude el bloqueo de IPs de toDus
+## 🌐 Bloqueo de IPs de toDus — hallazgos definitivos (2027-01-01)
 
-El servidor de toDus **bloquea los rangos IP de los runners alojados de
-GitHub en ambas capas**: la emisión de JWT en `auth.todus.cu` (403 aunque la
-contraseña sea correcta) y el SASL del XMPP (un JWT válido y fresco es
-rechazado). La solución: el workflow instala **Cloudflare WARP**
-([alphaxcv/warp@1.0](https://github.com/alphaxcv/warp), `stack: dual`) y todo
-el tráfico del runner —auth y XMPP— sale por una **IP de Cloudflare**.
+toDus filtra por **IP de origen en ambas capas**, y ni los runners de GitHub
+ni Cloudflare WARP pasan el filtro (probado en vivo):
 
-- Antes de arrancar, una sonda pide un JWT a `auth.todus.cu` por WARP; si
-  sale bloqueada, rota la identidad WARP (`warp-rotate`, equivalente a
-  `warp-cli registration delete` + `registration new`) hasta 3 veces — cada
-  rotación da una IP de salida nueva.
-- Durante el run, si el refresco del JWT (cada ~23 h) vuelve a fallar, el
-  propio puente ejecuta `sudo warp-rotate` y reintenta (ver
-  `todus/client.py::_rotate_warp`). La rotación corta las conexiones vivas;
-  el puente se reconecta solo a Telegram y toDus.
-- El secret `TODUS_JWT` queda como último respaldo si WARP fallara entero.
+| IP de salida | auth.todus.cu (JWT) | im.todus.cu:1756 (SASL XMPP) |
+|---|---|---|
+| Servidor Alibaba HK (permitida) | ✅ 200 | ✅ `<ok/>` |
+| Runner GitHub (Azure) | ❌ 403 unauthorized | ❌ not-authorized (JWT válido) |
+| **Cloudflare WARP** (alphaxcv/warp@1.0, dual) | ❌ 403 unauthorized | ❌ not-authorized (JWT válido y fresco) |
+
+El workflow monta WARP exactamente como pedido (`alphaxcv/warp@1.0`,
+`stack: dual`), con rotación de identidad (`warp-rotate`, equivalente a
+`warp-cli registration delete` + `registration new`) — la rotación **funciona**
+y cambia la IP de salida (104.28.216.161 → 104.28.248.161 → 104.28.210.136),
+pero todo el rango WARP de Cloudflare está bloqueado por toDus.
+
+**Conclusión**: el puente necesita un ejecutor con IP no bloqueada. La
+variable de repo `RUNNER_LABEL` permite apuntar el mismo workflow a un runner
+*self-hosted* (p. ej. una MV propia) sin tocar el código. Los JWT (~23 h,
+multi-token) los renueva el propio puente con la contraseña mientras la IP
+del ejecutor esté permitida; el secret `TODUS_JWT` queda como respaldo.
 
 ## 📚 Activar el puente en otros grupos
 
