@@ -49,46 +49,12 @@ jobs:
             echo "fresh token state"
           fi
 
-      - name: Debug auth (retries)
-        env:
-          TODUS_NUMBER: ${{ secrets.TODUS_NUMBER }}
-          TODUS_PASSWD: ${{ secrets.TODUS_PASSWD }}
-        run: |
-          python - <<'EOF'
-          import os, socket, sys, time
-          sys.path.insert(0, '.')
-          from todus.auth import TodusAuth, AuthError
-          print('resolved auth.todus.cu ->', socket.gethostbyname('auth.todus.cu'))
-          print('egress IP check:')
-          os.system('curl -sS -m 10 https://api.ipify.org || true')
-          print()
-          auth = TodusAuth()
-          num = os.environ['TODUS_NUMBER']
-          pw = os.environ['TODUS_PASSWD']
-          print('number:', num, '| passwd len:', len(pw))
-          for attempt in range(3):
-              try:
-                  r = auth.token(num, pw)
-                  print('AUTH OK, jwt len', len(r['token']))
-                  break
-              except AuthError as e:
-                  print(f'attempt {attempt+1}: {e}')
-                  time.sleep(8)
-          else:
-              # compare with a WRONG password: same error means IP-level block
-              try:
-                  auth.token(num, 'x'*50)
-              except AuthError as e:
-                  print('wrong-pw probe:', e)
-              print('AUTH FAILED after retries')
-              sys.exit(1)
-          EOF
-
       - name: Run bridge (~5h30m)
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TODUS_NUMBER: ${{ secrets.TODUS_NUMBER }}
           TODUS_PASSWD: ${{ secrets.TODUS_PASSWD }}
+          TODUS_JWT: ${{ secrets.TODUS_JWT }}
           TODUS_NAMES: ${{ secrets.TODUS_NAMES }}
           DB_PATH: ${{ github.workspace }}/bridge.db
           TODUS_STATE_PATH: ${{ github.workspace }}/bridge.db.state

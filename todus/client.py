@@ -32,7 +32,10 @@ class ToDusClient:
         self.http = None
         self.on_message = None
         if state_path and os.path.exists(state_path):
-            st = json.load(open(state_path))
+            try:
+                st = json.load(open(state_path))
+            except Exception:
+                st = {}
             self.password = self.password or st.get('passwd')
             self.token = self.token or st.get('token')
             self.token_expire = st.get('token_expire', 0)
@@ -40,6 +43,15 @@ class ToDusClient:
     # ---------------- auth ----------------
 
     async def ensure_token(self, force: bool = False) -> str:
+        # externally issued JWT (e.g. from a host whose IP is allowed by the
+        # toDus auth server; Azure/GH-runner ranges are blocked)
+        env_jwt = os.environ.get('TODUS_JWT', '').strip()
+        if env_jwt and env_jwt != self.token:
+            self.token = env_jwt
+            self.token_expire = time.time() + 20 * 3600   # assume ~23h validity
+            log.info('using externally provided TODUS_JWT')
+            self._save_state()
+            return self.token
         if not force and self.token and time.time() < self.token_expire - 300:
             return self.token
         if not self.password:
