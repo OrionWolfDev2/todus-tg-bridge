@@ -39,12 +39,11 @@ jobs:
         with:
           stack: dual
 
-      - name: Verify WARP egress + toDus auth (rotate if blocked)
+      - name: Verify WARP egress + toDus auth (info only)
         env:
           TODUS_NUMBER: ${{ secrets.TODUS_NUMBER }}
           TODUS_PASSWD: ${{ secrets.TODUS_PASSWD }}
         run: |
-          set -e
           echo "egress IPv4: $(curl -4s --connect-timeout 8 https://api.ipify.org || echo N/A)"
           echo "egress IPv6: $(curl -6s --connect-timeout 8 https://api64.ipify.org || echo N/A)"
           cat > /tmp/auth_probe.py <<'EOF'
@@ -55,18 +54,13 @@ jobs:
               r = TodusAuth().token(os.environ['TODUS_NUMBER'], os.environ['TODUS_PASSWD'])
               print('AUTH OK via WARP - jwt len', len(r['token']))
           except AuthError as e:
-              print('AUTH FAIL:', e)
-              sys.exit(1)
+              print('AUTH FAIL (expected on blocked ranges):', e)
+          except Exception as e:
+              print('AUTH PROBE ERROR:', e)
           EOF
-          for attempt in 1 2 3; do
-            if python /tmp/auth_probe.py; then exit 0; fi
-            echo "auth blocked (attempt $attempt) - rotating WARP identity for a fresh egress IP"
-            sudo warp-rotate || true
-            sleep 3
-            echo "new egress IPv4: $(curl -4s --connect-timeout 8 https://api.ipify.org || echo N/A)"
-          done
-          echo "AUTH FAILED after 3 WARP rotations"
-          exit 1
+          python /tmp/auth_probe.py || true
+          echo "NOTE: direct auth may be blocked for this egress IP; the bridge"
+          echo "will fall back to the TODUS_JWT secret for XMPP."
 
       - name: Restore state
         env:
