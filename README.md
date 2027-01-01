@@ -122,37 +122,50 @@ reenvían (protección de bucle). No uses esa cuenta para chatear.
 - `/id` + `/bridge` + confirmación en ambos grupos ✅
 - Reconexión con cola offline de toDus ✅
 
-## 🔑 Mantenimiento del JWT (~24 h)
+## 🌐 WARP: cómo el puente elude el bloqueo de IPs de toDus
 
 El servidor de toDus **bloquea los rangos IP de los runners alojados de
-GitHub** en ambas capas: la emisión de JWT en `auth.todus.cu` (403 aunque la
-contraseña sea correcta) **y también el SASL del XMPP** (un JWT fresco y
-válido es rechazado con `not-authorized` desde esas IPs). El puente por
-tanto necesita un ejecutor con IP no bloqueada: variable de repo
-`RUNNER_LABEL` para apuntar a un runner *self-hosted* (p. ej. una MV). Los JWT duran
-~23 h y coexisten entre sí (emitir uno no invalida el anterior).
+GitHub en ambas capas**: la emisión de JWT en `auth.todus.cu` (403 aunque la
+contraseña sea correcta) y el SASL del XMPP (un JWT válido y fresco es
+rechazado). La solución: el workflow instala **Cloudflare WARP**
+([alphaxcv/warp@1.0](https://github.com/alphaxcv/warp), `stack: dual`) y todo
+el tráfico del runner —auth y XMPP— sale por una **IP de Cloudflare**.
 
-El puente resuelve el token en cadena, en este orden:
+- Antes de arrancar, una sonda pide un JWT a `auth.todus.cu` por WARP; si
+  sale bloqueada, rota la identidad WARP (`warp-rotate`, equivalente a
+  `warp-cli registration delete` + `registration new`) hasta 3 veces — cada
+  rotación da una IP de salida nueva.
+- Durante el run, si el refresco del JWT (cada ~23 h) vuelve a fallar, el
+  propio puente ejecuta `sudo warp-rotate` y reintenta (ver
+  `todus/client.py::_rotate_warp`). La rotación corta las conexiones vivas;
+  el puente se reconecta solo a Telegram y toDus.
+- El secret `TODUS_JWT` queda como último respaldo si WARP fallara entero.
 
-1. **JWT en caché** (estado persistido cifrado en `data/state.enc`)
-2. **Emisión directa** contra `auth.todus.cu` (funciona desde IPs permitidas)
-3. **Secret `TODUS_JWT`**: un JWT emitido desde un host permitido
-   (p. ej. con `python -c "from todus.auth import TodusAuth; ..."`)
+## 📚 Activar el puente en otros grupos
 
-Si el JWT vence y ninguna vía funciona, el run termina ordenadamente,
-persiste el estado y el **cron cada 6 h** reintenta; en cuanto el secret
-`TODUS_JWT` se actualice con un JWT fresco, el puente se recupera solo.
-Para emitirlo desde una IP permitida:
+Cada vínculo une **un grupo de Telegram** con **un grupo de toDus**:
 
-```python
-import json, sys
-sys.path.insert(0, '.')
-from todus.auth import TodusAuth
-pw = json.load(open('passwd.json'))['passwd']   # contraseña de la cuenta puente
-print(TodusAuth().token('5363285436', pw)['token'])
-```
+1. **Telegram** — agrega a [@todusbridgetg_bot](https://t.me/todusbridgetg_bot)
+   al grupo y hazlo **administrador** (así ve todos los mensajes, no solo los
+   comandos).
+2. **Telegram** — en ese grupo envía `/id`. El bot responde con el ID del
+   grupo, p. ej. `-1001234567890`.
+3. **toDus** — asegúrate de que la cuenta del puente
+   (**Telegram Bridge**, `telegrambridge`, número `5363285436`) sea miembro
+   del grupo de toDus: en la app toDus, agrégala como a cualquier contacto.
+4. **toDus** — en ese grupo escribe:
+   ```
+   /bridge -1001234567890
+   ```
+   (el ID que te dio `/id`).
+5. Ambos grupos reciben: *«✅ Ambos grupos fueron vinculados»*. Listo —
+   textos, fotos, videos, audios, notas de voz y respuestas cruzan con el
+   formato **`Nombre: mensaje`**.
 
-y actualizar el secret: `gh secret set TODUS_JWT -b "<jwt>"`.
+Puedes tener varios vínculos a la vez (cada par va en la misma base de
+datos). Para desvincular un grupo: `/unlink` en el grupo de toDus. Para
+cambiar un grupo de Telegram por otro, repite el `/bridge` con el nuevo ID
+desde el mismo grupo de toDus (reemplaza el vínculo anterior).
 
 ## ⚠️ Aviso
 

@@ -31,6 +31,43 @@ jobs:
           pip install -r requirements.txt
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
+      # toDus blocks GitHub-hosted runner IP ranges (both auth.todus.cu JWT
+      # issuance and im.todus.cu SASL). Route ALL traffic through Cloudflare
+      # WARP (dual-stack WireGuard) so we egress with a Cloudflare IP.
+      - name: Setup Cloudflare WARP
+        uses: alphaxcv/warp@1.0
+        with:
+          stack: dual
+
+      - name: Verify WARP egress + toDus auth (rotate if blocked)
+        env:
+          TODUS_NUMBER: ${{ secrets.TODUS_NUMBER }}
+          TODUS_PASSWD: ${{ secrets.TODUS_PASSWD }}
+        run: |
+          set -e
+          echo "egress IPv4: $(curl -4s --connect-timeout 8 https://api.ipify.org || echo N/A)"
+          echo "egress IPv6: $(curl -6s --connect-timeout 8 https://api64.ipify.org || echo N/A)"
+          cat > /tmp/auth_probe.py <<'EOF'
+          import os, sys
+          sys.path.insert(0, os.getcwd())
+          from todus.auth import TodusAuth, AuthError
+          try:
+              r = TodusAuth().token(os.environ['TODUS_NUMBER'], os.environ['TODUS_PASSWD'])
+              print('AUTH OK via WARP - jwt len', len(r['token']))
+          except AuthError as e:
+              print('AUTH FAIL:', e)
+              sys.exit(1)
+          EOF
+          for attempt in 1 2 3; do
+            if python /tmp/auth_probe.py; then exit 0; fi
+            echo "auth blocked (attempt $attempt) - rotating WARP identity for a fresh egress IP"
+            sudo warp-rotate || true
+            sleep 3
+            echo "new egress IPv4: $(curl -4s --connect-timeout 8 https://api.ipify.org || echo N/A)"
+          done
+          echo "AUTH FAILED after 3 WARP rotations"
+          exit 1
+
       - name: Restore state
         env:
           DB_ENC_KEY: ${{ secrets.DB_ENC_KEY }}

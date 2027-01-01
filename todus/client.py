@@ -96,14 +96,59 @@ class ToDusClient:
             raise RuntimeError(f'no password for {self.number}; register first')
         auth = TodusAuth()
         loop = asyncio.get_event_loop()
-        r = await loop.run_in_executor(None, auth.token, self.number, self.password)
-        self.token = r['token']
-        self.token_expire = _jwt_exp(self.token) or (
-            r['expire'] or int(time.time() + 23 * 3600))
-        log.info('token refreshed for %s (valid for %.1fh)', self.number,
-                 (self.token_expire - time.time()) / 3600)
-        self._save_state()
-        return self.token
+        last_err = None
+        for attempt in range(3):
+            try:
+                r = await loop.run_in_executor(
+                    None, auth.token, self.number, self.password)
+                self.token = r['token']
+                self.token_expire = _jwt_exp(self.token) or (
+                    r['expire'] or int(time.time() + 23 * 3600))
+                log.info('token refreshed for %s (valid for %.1fh)', self.number,
+                         (self.token_expire - time.time()) / 3600)
+                self._save_state()
+                return self.token
+            except Exception as e:
+                last_err = e
+                log.warning('token refresh attempt %d failed: %s', attempt + 1, e)
+                # auth.todus.cu blocks some IP ranges (e.g. GitHub runners);
+                # on WARP-equipped hosts, rotate to a fresh egress IP and retry
+                if await self._rotate_warp():
+                    continue
+                raise
+        raise last_err
+
+    async def _rotate_warp(self) -> bool:
+        """Rotate the Cloudflare WARP identity for a fresh egress IP.
+
+        Equivalent of `warp-cli registration delete && warp-cli registration
+        new` for the wgcf-based setup (alphaxcv/warp action): the warp-rotate
+        script drops the tunnel, deletes the registration, registers a new
+        one and brings the tunnel back up. Breaks live connections (XMPP,
+        Telegram) — callers should expect a reconnect right after.
+        """
+        import asyncio as _aio
+        rotate_cmd = '/usr/local/bin/warp-rotate'
+        if not os.path.exists(rotate_cmd):
+            log.debug('no warp-rotate available (not a WARP host)')
+            return False
+        log.warning('rotating WARP identity for a fresh egress IP …')
+        try:
+            proc = await _aio.create_subprocess_exec(
+                'sudo', rotate_cmd,
+                stdout=_aio.subprocess.PIPE, stderr=_aio.subprocess.STDOUT)
+            try:
+                out, _ = await _aio.wait_for(proc.communicate(), 120)
+            except _aio.TimeoutError:
+                proc.kill()
+                log.error('warp-rotate timed out')
+                return False
+            log.info('warp-rotate rc=%d out=%s', proc.returncode,
+                     (out or b'').decode('utf-8', 'replace')[:200])
+            return proc.returncode == 0
+        except Exception:
+            log.exception('warp-rotate failed to run')
+            return False
 
     def _save_state(self):
         if self.state_path:
