@@ -142,7 +142,8 @@ class ToDusClient:
     async def send_group_media(self, room: str, kind: str, data: bytes,
                                filename: str, caption: str,
                                reply_xml: str | None = None,
-                               width=0, height=0, thumb: str | None = None,
+                               width=0, height=0, duration=0,
+                               thumb: str | None = None,
                                hash_hex: str | None = None) -> str:
         """Upload a file to toDus S3 and send it in a group."""
         import hashlib
@@ -159,7 +160,8 @@ class ToDusClient:
                 raise RuntimeError(f'upload failed {r.status}: {body[:200]}')
         media = {'kind': kind, 'url': get, 'name': filename,
                  'size': len(data), 'hash': hash_hex,
-                 'width': width, 'height': height, 'thumb': thumb}
+                 'width': width, 'height': height, 'duration': duration,
+                 'thumb': thumb}
         return await self.xmpp.send_message(
             room, caption if caption else None, msg_type='gc',
             media=media, reply_xml=reply_xml)

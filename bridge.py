@@ -88,13 +88,16 @@ class Bridge:
         return nick
 
     def fmt(self, name: str, text: str | None) -> str:
-        return f'{name}: {text}' if text else f'{name}:'
+        """`**Nombre:** mensaje` — bold renders in toDus (Markwon) and TG (md)."""
+        safe = re.sub(r'[*_`\[\]~|]', '', name or '').strip() or 'Usuario'
+        return f'**{safe}:** {text}' if text else f'**{safe}:**'
 
     # ---------------------------------------------------------------- setup
 
     async def start(self):
         # -- telegram bot
         self.tg = TelegramClient(StringSession(''), API_ID, API_HASH)
+        self.tg.parse_mode = 'md'   # render **Nombre:** as bold
         await self.tg.start(bot_token=BOT_TOKEN)
         me = await self.tg.get_me()
         self.bot_id = me.id
@@ -204,7 +207,7 @@ class Bridge:
         if kind and data is not None:
             if len(data) > TODUS_MAX_UL:
                 await event.reply(
-                    f'⚠️ {name}: [archivo demasiado grande para toDus '
+                    f'⚠️ **{name}:** [archivo demasiado grande para toDus '
                     f'({len(data) // (1024 * 1024)} MB)]')
                 return
             body = self.fmt(name, text)
@@ -212,7 +215,8 @@ class Bridge:
                 mid = await self.todus.send_group_media(
                     room, kind, data, fname, body,
                     reply_xml=reply_xml,
-                    width=extra.get('width', 0), height=extra.get('height', 0))
+                    width=extra.get('width', 0), height=extra.get('height', 0),
+                    duration=extra.get('duration', 0))
                 self.db.map_message(bridge['id'], msg.id, mid)
             except Exception as e:
                 log.exception('send to todus failed')
@@ -277,13 +281,16 @@ class Bridge:
             if mime.startswith('image/'):
                 return 'image', blob, fname or 'imagen', {}
             if mime.startswith('video/'):
-                w = next((a.w for a in attrs if isinstance(a, DocumentAttributeVideo)), 0)
-                h = next((a.h for a in attrs if isinstance(a, DocumentAttributeVideo)), 0)
-                return 'video', blob, fname or 'video.mp4', {'width': w, 'height': h}
+                va = next((a for a in attrs if isinstance(a, DocumentAttributeVideo)), None)
+                return 'video', blob, fname or 'video.mp4', {
+                    'width': va.w if va else 0, 'height': va.h if va else 0,
+                    'duration': va.duration if va else 0}
             if audio_attr is not None and audio_attr.voice:
-                return 'voice', blob, fname or 'nota_de_voz.ogg', {}
+                return 'voice', blob, fname or 'nota_de_voz.ogg', {
+                    'duration': audio_attr.duration}
             if mime.startswith('audio/'):
-                return 'audio', blob, fname or 'audio', {}
+                return 'audio', blob, fname or 'audio', {
+                    'duration': audio_attr.duration if audio_attr else 0}
             return 'file', blob, fname or 'archivo', {}
         return None, None, None, {}
 

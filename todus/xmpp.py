@@ -423,6 +423,7 @@ class ToDusXMPP:
                     'hash': a.get('h', ''),
                     'width': int(a.get('w', 0) or 0),
                     'height': int(a.get('he', 0) or 0),
+                    'duration': int(a.get('d', 0) or 0),
                     'thumb': a.get('tnail', ''),
                 }
                 break
@@ -481,6 +482,8 @@ class ToDusXMPP:
             if kind in ('image', 'gif', 'video'):
                 a['w'] = str(media.get('width', 0))
                 a['he'] = str(media.get('height', 0))
+            if kind in ('audio', 'video', 'voice') and media.get('duration'):
+                a['d'] = str(int(media['duration']))
             if media.get('thumb'):
                 a['tnail'] = media['thumb']
             parts.append(f'<{kind} xmlns="{ns}"{attrs_str(a)}/>')
