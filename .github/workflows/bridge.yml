@@ -49,6 +49,32 @@ jobs:
             echo "fresh token state"
           fi
 
+      - name: Debug auth (retries)
+        env:
+          TODUS_NUMBER: ${{ secrets.TODUS_NUMBER }}
+          TODUS_PASSWD: ${{ secrets.TODUS_PASSWD }}
+        run: |
+          python - <<'EOF'
+          import os, sys, time
+          sys.path.insert(0, '.')
+          from todus.auth import TodusAuth, AuthError
+          auth = TodusAuth()
+          num = os.environ['TODUS_NUMBER']
+          pw = os.environ['TODUS_PASSWD']
+          print('number:', num, '| passwd len:', len(pw))
+          for attempt in range(4):
+              try:
+                  r = auth.token(num, pw)
+                  print('AUTH OK, jwt len', len(r['token']))
+                  break
+              except AuthError as e:
+                  print(f'attempt {attempt+1}: {e}')
+                  time.sleep(10)
+          else:
+              print('AUTH FAILED after retries')
+              sys.exit(1)
+          EOF
+
       - name: Run bridge (~5h30m)
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}

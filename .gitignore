@@ -1,7 +1,7 @@
 *.db
 *.db.state
-*.db.enc
-*.state.enc
+
+
 *.session
 *.session-journal
 __pycache__/
