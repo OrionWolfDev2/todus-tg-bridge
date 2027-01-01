@@ -4,6 +4,12 @@ on:
   workflow_dispatch:
   repository_dispatch:
     types: [restart]
+  schedule:
+    - cron: '0 */6 * * *'   # safety net: revive at most every 6h if self-restart failed
+
+concurrency:
+  group: bridge
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -39,6 +45,8 @@ jobs:
           if [ -f data/state.enc ]; then
             openssl enc -aes-256-cbc -pbkdf2 -d -in data/state.enc -out bridge.db.state -k "$DB_ENC_KEY"
             echo "restored token state"
+          else
+            echo "fresh token state"
           fi
 
       - name: Run bridge (~5h30m)
@@ -46,6 +54,7 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TODUS_NUMBER: ${{ secrets.TODUS_NUMBER }}
           TODUS_PASSWD: ${{ secrets.TODUS_PASSWD }}
+          TODUS_NAMES: ${{ secrets.TODUS_NAMES }}
           DB_PATH: ${{ github.workspace }}/bridge.db
           TODUS_STATE_PATH: ${{ github.workspace }}/bridge.db.state
           BRIDGE_RUN_SECONDS: '19800'   # 5h30m, then graceful shutdown
@@ -53,19 +62,28 @@ jobs:
         run: python bridge.py
 
       - name: Persist state (encrypted)
+        if: always()
         env:
           DB_ENC_KEY: ${{ secrets.DB_ENC_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          openssl enc -aes-256-cbc -pbkdf2 -e -in bridge.db -out data/bridge.db.enc -k "$DB_ENC_KEY"
-          openssl enc -aes-256-cbc -pbkdf2 -e -in bridge.db.state -out data/state.enc -k "$DB_ENC_KEY" || true
+          if [ -f bridge.db ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -e -in bridge.db -out data/bridge.db.enc -k "$DB_ENC_KEY"
+          fi
+          if [ -f bridge.db.state ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -e -in bridge.db.state -out data/state.enc -k "$DB_ENC_KEY"
+          fi
           git config user.name "bridge-bot"
           git config user.email "bridge-bot@users.noreply.github.com"
-          git add data/*.enc
-          git commit -m "db: persist $(date -u +%FT%TZ) [skip ci]" || echo "nothing to commit"
-          git push
+          git add data/*.enc 2>/dev/null || true
+          git diff --cached --quiet && echo "nothing to commit" || {
+            git commit -m "db: persist $(date -u +%FT%TZ) [skip ci]"
+            git push
+          }
 
-      - name: Schedule next run
+      - name: Schedule next run (only on clean exit)
+        if: success()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

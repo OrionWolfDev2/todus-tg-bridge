@@ -39,8 +39,8 @@ class ToDusClient:
 
     # ---------------- auth ----------------
 
-    async def ensure_token(self) -> str:
-        if self.token and time.time() < self.token_expire - 300:
+    async def ensure_token(self, force: bool = False) -> str:
+        if not force and self.token and time.time() < self.token_expire - 300:
             return self.token
         if not self.password:
             raise RuntimeError(f'no password for {self.number}; register first')
@@ -81,7 +81,21 @@ class ToDusClient:
         self.xmpp = ToDusXMPP(self.number, on_message=self._on_msg,
                               on_event=self._on_event,
                               resource_suffix=self.resource_suffix)
-        await self.xmpp.connect(token)
+        try:
+            await self.xmpp.connect(token)
+        except Exception as e:
+            # toDus JWTs appear single-session: a cached token can be
+            # invalidated by any newer token request. Force a fresh one.
+            log.warning('connect failed (%s); forcing token refresh', e)
+            try:
+                await self.xmpp.disconnect()
+            except Exception:
+                pass
+            token = await self.ensure_token(force=True)
+            self.xmpp = ToDusXMPP(self.number, on_message=self._on_msg,
+                                  on_event=self._on_event,
+                                  resource_suffix=self.resource_suffix)
+            await self.xmpp.connect(token)
 
     async def _on_event(self, event, data):
         log.info('xmpp event: %s', event)
